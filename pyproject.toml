@@ -1,0 +1,25 @@
+[project]
+name = "km-gsic-mcp"
+version = "0.1.0"
+description = "MCP สำหรับค้นและอ่าน GSIC Knowledge Hub"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "httpx2==2.17.1",
+    "keyring==25.7.0",
+    "mcp==2.3.0",
+    "pypdf>=7.2.0",
+    "python-docx>=1.2.0",
+]
+
+[project.scripts]
+km-gsic-mcp = "km_gsic_mcp:main"
+
+[build-system]
+requires = ["uv_build>=0.11.2,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
