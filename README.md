@@ -7,13 +7,24 @@
 | `km_search` | ค้นความรู้ กรองตามประเภท หมวด กลุ่มงาน ปี |
 | `km_get_knowledge` | อ่านฉบับเผยแพร่เป็น Markdown เรื่องยาวแบ่งเป็นตอน |
 | `km_read_document` | อ่าน docx/pdf บนเครื่อง (ไม่รองรับเอกสารสแกน) |
+| `km_list_pdf_images` | ดูลำดับและขนาดภาพฝังในหน้า PDF ที่เลือก |
 | `km_check_sources` * | ตรวจว่าเลขเคสหรือไฟล์ใดบันทึกแล้ว |
 | `km_find_drafts` * `km_get_draft` * | หาและอ่านร่างเดิม |
 | `km_create_draft` * | สร้างร่างจากหลายแหล่งที่มา |
 | `km_append_draft` * | ต่อเติมเรื่องเดิม หรือผูกแหล่งที่มาเพิ่ม |
+| `km_add_draft_image` * | อัปโหลดไฟล์ภาพหรือสกัดภาพจากหน้า PDF แล้วฝังท้ายเนื้อหาร่าง |
+| `km_add_draft_pdf_images` * | เลือกหลายภาพจาก PDF เดียวและฝังท้ายร่างพร้อมกัน |
 | `km_replace_text` * | แทนคำในชื่อ สรุป และเนื้อหา (เป็นร่างให้คนตรวจ) |
 
 \* ต้องใช้โทเคนขอบเขต "อ่าน และสร้างหรือต่อเติมร่าง" ออกได้เฉพาะบัญชีที่เขียนความรู้ได้
+
+เรียก `km_get_draft` เพื่อรับ `version` แล้วส่ง `id`, `version`, `path` (พาธเต็ม) และ `alt` ให้ `km_add_draft_image` เพิ่ม `caption` เพื่อระบุคำบรรยายหรือที่มาได้ เมื่อเพิ่มหลายภาพ ให้ใช้ `version` จากผลล่าสุดทุกครั้ง เปิด `preview_url` เพื่อตรวจภาพในร่าง
+
+รองรับภาพนิ่ง PNG, JPEG และ WebP สูงสุด 5 MiB และ 20 ล้านพิกเซลต่อภาพ อ่านไฟล์จาก Downloads, Documents หรือ Desktop ตามค่าเริ่มต้น กำหนดโฟลเดอร์เองผ่าน `KM_DOC_DIRS` ได้
+
+สำหรับ PDF ให้ส่งพาธของ PDF เป็น `path` และเลือก `page` โดยนับหน้าแรกของไฟล์เป็น 1 ถ้ามีหลายภาพ ใช้ `km_list_pdf_images` ดูลำดับและขนาด แล้วส่ง `image_index` ของภาพที่ต้องการ เครื่องมือสกัดเฉพาะภาพที่ฝังใน PDF และส่งภาพจากหน่วยความจำ รองรับ PDF สูงสุด 20 MiB และ 300 หน้า
+
+เมื่อเลือกหลายภาพจาก PDF เดียว ให้ใช้ `km_add_draft_pdf_images` พร้อม `id`, `version`, `path` และ `selections` โดยแต่ละรายการระบุ `page`, `image_index` เมื่อหน้านั้นมีหลายภาพ, `alt` และ `caption` ตามต้องการ รองรับสูงสุด 10 ภาพ รวมไม่เกิน 15 MiB ภาพจะถูกฝังตามลำดับที่ส่ง และทั้งชุดบันทึกในครั้งเดียว
 
 ## ติดตั้ง
 
@@ -151,6 +162,8 @@ uv run --locked pytest
 - `GET /api/km/v1/drafts?query=` · `GET /api/km/v1/drafts/{id}?cursor=`
 - `POST /api/km/v1/drafts` `{title, summary, type, category, markdown, sources:[{ref,label}]}`
 - `POST /api/km/v1/drafts/{id}/append` `{version, sources, markdown?}`
+- `POST /api/km/v1/drafts/{id}/images` `{version, image, alt, caption?}` โดย `image` เป็น Base64
+- เส้นทางเดียวกันรับ `{version, images: [{image, alt, caption?}, ...]}` เพื่อฝังหลายภาพและคืน `images` ตามลำดับเดิม
 - `POST /api/km/v1/drafts/{id}/replace` `{version, replacements:[{find, replace}]}`
 
 ## สัญญาอนุญาต

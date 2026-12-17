@@ -3,6 +3,8 @@ import json
 import os
 import subprocess
 import sys
+from base64 import b64decode
+from io import BytesIO
 
 import httpx2
 import keyring
@@ -63,6 +65,98 @@ def ok(body):
 
 
 DRAFT = {"id": "7QX2AB", "title": "ร่าง", "stage": "draft", "type": "howto", "summary": "ส", "access_level": "ภายในศูนย์ฯ", "updated_at": "x", "version": "v1", "sources": [{"ref": "GDC-2026-000050", "label": "GDC-2026-000050"}], "edit_url": "http://localhost:3100/admin"}
+
+
+def test_add_draft_image(tmp_path, monkeypatch):
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    monkeypatch.setenv("KM_DOC_DIRS", str(allowed))
+    local = allowed / "figure.png"
+    local.write_bytes(b"image")
+    outside = tmp_path / "figure.png"
+    outside.write_bytes(b"image")
+    args = {"id": "7QX2AB", "version": "v1", "path": str(local), "alt": "แผนภาพ", "caption": "ภาพที่ 1"}
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, json.loads(req.content)))
+        return httpx2.Response(200, json=DRAFT | {
+            "version": "v2", "image": {"id": 5, "alt": args["alt"], "caption": args["caption"], "filename": "figure.webp"},
+            "preview_url": "http://localhost:3100/preview/1",
+        })
+
+    result = call(handler, "km_add_draft_image", args)
+    assert not result.is_error
+    assert result.structured_content["version"] == "v2"
+    assert result.structured_content["image"]["id"] == 5
+    assert call(handler, "km_add_draft_image", args | {"path": str(outside)}).is_error
+    assert seen == [("POST", "/api/km/v1/drafts/7QX2AB/images", {
+        "version": "v1", "alt": args["alt"], "caption": args["caption"], "image": "aW1hZ2U=",
+    })]
+
+
+def test_list_and_embed_pdf_image(tmp_path, monkeypatch):
+    from PIL import Image
+    from pypdf import PdfReader, PdfWriter
+
+    monkeypatch.setenv("KM_DOC_DIRS", str(tmp_path))
+    writer = PdfWriter()
+    writer.add_blank_page(100, 100)
+    target = writer.add_blank_page(100, 100)
+    for size, color in [((16, 10), "red"), ((20, 12), "blue")]:
+        buffer = BytesIO()
+        Image.new("RGB", size, color).save(buffer, "PDF")
+        buffer.seek(0)
+        target.merge_page(PdfReader(buffer).pages[0])
+    buffer.seek(0)
+    writer.add_page(PdfReader(buffer).pages[0])
+    path = tmp_path / "figures.pdf"
+    writer.write(path)
+    source = {"path": str(path), "page": 2}
+    args = {**source, "id": "7QX2AB", "version": "v1", "alt": "ภาพที่เลือก"}
+    sent = []
+
+    def handler(req):
+        sent.append(json.loads(req.content))
+        return httpx2.Response(200, json=DRAFT | {
+            "version": "v2", "image": {"id": 6, "alt": args["alt"], "caption": "", "filename": "selected.webp"},
+            "preview_url": "http://localhost:3100/preview/1",
+        })
+
+    empty = call(handler, "km_list_pdf_images", source | {"page": 1})
+    assert empty.structured_content["images"] == []
+    listed = call(handler, "km_list_pdf_images", source)
+    assert not listed.is_error
+    assert [(x["index"], x["width"], x["height"]) for x in listed.structured_content["images"]] == [(1, 16, 10), (2, 20, 12)]
+    for invalid in [args, args | {"page": None}, args | {"page": 1}, args | {"page": 4}, args | {"image_index": 3}]:
+        assert call(handler, "km_add_draft_image", invalid).is_error
+    assert sent == []
+    inserted = call(handler, "km_add_draft_image", args | {"image_index": 2})
+    assert not inserted.is_error and inserted.structured_content["image"]["id"] == 6
+    assert len(sent) == 1 and set(sent[0]) == {"version", "alt", "caption", "image"}
+    with Image.open(BytesIO(b64decode(sent[0]["image"]))) as image:
+        assert image.size == (20, 12)
+        red, green, blue = image.getpixel((0, 0))
+        assert blue > 200 and red < 20 and green < 20
+
+    combined = []
+
+    def batch_handler(req):
+        body = json.loads(req.content)
+        combined.append(body)
+        images = [{"id": i, "alt": x["alt"], "caption": "", "filename": f"{i}.webp"} for i, x in enumerate(body["images"], start=6)]
+        return httpx2.Response(200, json=DRAFT | {"version": "v3", "images": images, "preview_url": "http://localhost:3100/preview/1"})
+
+    batch = {"path": str(path), "id": "7QX2AB", "version": "v2"}
+    selections = [{"page": 3, "alt": "ภาพสีน้ำเงิน"}, {"page": 2, "image_index": 1, "alt": "ภาพสีแดง"}]
+    bad = [selections[0], selections[1] | {"image_index": 4}]
+    assert call(batch_handler, "km_add_draft_pdf_images", batch | {"selections": bad}).is_error
+    assert call(batch_handler, "km_add_draft_pdf_images", batch | {"selections": [selections[0]] * 2}).is_error
+    inserted = call(batch_handler, "km_add_draft_pdf_images", batch | {"selections": selections})
+    assert not inserted.is_error
+    assert [(img["page"], img["image_index"]) for img in inserted.structured_content["images"]] == [(3, 1), (2, 1)]
+    assert len(combined) == 1 and combined[0]["version"] == "v2"
+    assert [Image.open(BytesIO(b64decode(x["image"]))).size for x in combined[0]["images"]] == [(20, 12), (16, 10)]
 
 
 def test_replace_text():
@@ -147,9 +241,9 @@ def test_tools_annotations():
             return (await c.list_tools()).tools
 
     tools = asyncio.run(go())
-    assert sorted(t.name for t in tools) == ["km_append_draft", "km_check_sources", "km_create_draft", "km_find_drafts", "km_get_draft", "km_get_knowledge", "km_read_document", "km_replace_text", "km_search"]
+    assert sorted(t.name for t in tools) == ["km_add_draft_image", "km_add_draft_pdf_images", "km_append_draft", "km_check_sources", "km_create_draft", "km_find_drafts", "km_get_draft", "km_get_knowledge", "km_list_pdf_images", "km_read_document", "km_replace_text", "km_search"]
     assert all(t.output_schema and t.annotations.destructive_hint is False for t in tools)
-    assert {t.name for t in tools if not t.annotations.read_only_hint} == {"km_create_draft", "km_append_draft", "km_replace_text"}
+    assert {t.name for t in tools if not t.annotations.read_only_hint} == {"km_create_draft", "km_append_draft", "km_add_draft_image", "km_add_draft_pdf_images", "km_replace_text"}
 
 
 def test_search():

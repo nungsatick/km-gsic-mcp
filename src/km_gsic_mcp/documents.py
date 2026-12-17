@@ -22,21 +22,30 @@ def allowed_dirs() -> list[Path]:
     return [d.resolve() for d in dirs]
 
 
-def _load(path: str) -> tuple[str, bytes]:
+def read_local_file(path: str, suffixes: tuple[str, ...], max_bytes: int) -> tuple[str, bytes]:
     try:
-        p = Path(path.strip().strip('"')).resolve(strict=True)
+        candidate = Path(path.strip().strip('"'))
+        if not candidate.is_absolute():
+            raise ValueError
+        p = candidate.resolve(strict=True)
     except (OSError, ValueError):
         raise KmError("ไม่พบไฟล์ ใส่เส้นทางเต็มของไฟล์") from None
-    if p.suffix.lower() not in (".docx", ".pdf"):
-        raise KmError("อ่านได้เฉพาะไฟล์ .docx และ .pdf")
+    if p.suffix.lower() not in suffixes:
+        raise KmError(f"อ่านได้เฉพาะไฟล์ {', '.join(suffixes)}")
     if not any(p.is_relative_to(d) for d in allowed_dirs()):
         raise KmError("ไฟล์อยู่นอกโฟลเดอร์ที่อนุญาต (ตั้งได้ด้วย KM_DOC_DIRS)")
-    if not p.is_file() or p.stat().st_size > MAX_BYTES:
-        raise KmError("ไฟล์ต้องไม่เกิน 20 MB")
     try:
-        return p.name, p.read_bytes()
+        if not p.is_file():
+            raise KmError("เส้นทางนี้ต้องเป็นไฟล์")
+        if p.stat().st_size > max_bytes:
+            raise KmError(f"ไฟล์ต้องไม่เกิน {max_bytes // (1024 * 1024)} MiB")
+        with p.open("rb") as file:
+            data = file.read(max_bytes + 1)
     except OSError as e:
         raise KmError("เปิดไฟล์ไม่ได้ อาจเปิดค้างอยู่ในโปรแกรมอื่น") from e
+    if len(data) > max_bytes:
+        raise KmError(f"ไฟล์ต้องไม่เกิน {max_bytes // (1024 * 1024)} MiB")
+    return p.name, data
 
 
 def _docx(data: bytes) -> str:
@@ -68,7 +77,7 @@ def _docx(data: bytes) -> str:
     return "\n".join(lines())
 
 
-def _pdf(data: bytes) -> str:
+def open_pdf(data: bytes):
     import logging
 
     from pypdf import PdfReader
@@ -79,11 +88,16 @@ def _pdf(data: bytes) -> str:
         raise KmError("PDF มีรหัสผ่าน")
     if len(r.pages) > MAX_PAGES:
         raise KmError(f"PDF เกิน {MAX_PAGES} หน้า")
+    return r
+
+
+def _pdf(data: bytes) -> str:
+    r = open_pdf(data)
     return "\n\n".join(f"[หน้า {i}]\n{t}" for i, p in enumerate(r.pages, 1) if (t := (p.extract_text() or "").strip()))
 
 
 def read(path: str, part: int = 1) -> dict[str, object]:
-    name, data = _load(path)
+    name, data = read_local_file(path, (".docx", ".pdf"), MAX_BYTES)
     try:
         text = (_docx if name.lower().endswith(".docx") else _pdf)(data).strip()
     except KmError:

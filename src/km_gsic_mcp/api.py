@@ -68,6 +68,9 @@ class KmApi:
     def append_draft(self, id: str, body: dict[str, Any]) -> dict[str, Any]:
         return self._call(f"drafts/{quote(id, safe='')}/append", body=body)
 
+    def add_draft_image(self, id: str, body: dict[str, Any]) -> dict[str, Any]:
+        return self._call(f"drafts/{quote(id, safe='')}/images", body=body)
+
     def replace_text(self, id: str, body: dict[str, Any]) -> dict[str, Any]:
         return self._call(f"drafts/{quote(id, safe='')}/replace", body=body)
 

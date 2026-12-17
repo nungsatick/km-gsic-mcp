@@ -1,6 +1,8 @@
 """เครื่องมือ MCP: ค้น อ่าน และสร้างหรือต่อเติมร่าง การตรวจและเผยแพร่ทำโดยคนในหลังบ้าน"""
 
+from base64 import b64encode
 from importlib.metadata import version
+from pathlib import Path
 from typing import Annotated, Any
 
 from mcp.server import MCPServer
@@ -8,7 +10,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
 
-from . import documents
+from . import documents, pdf_images
 from .api import KmApi
 from .settings import KmError
 
@@ -23,7 +25,9 @@ INSTRUCTIONS = """ค้นและอ่านคลังความรู�
 3. ถ้ามีเรื่องเดิม ใช้ km_get_draft แล้ว km_append_draft เพิ่มเฉพาะเนื้อหาที่ยังไม่มี ถ้าไม่มีอะไรใหม่ให้ผูก sources โดยไม่ใส่ markdown ถ้าไม่มีเรื่องเดิม ใช้ km_create_draft หนึ่งร่างต่อหนึ่งเรื่อง
 4. เขียนเป็นความรู้ที่ใช้ซ้ำได้: อาการ สาเหตุ วิธีแก้ทีละขั้น วิธีตรวจผล ข้อควรระวัง ใช้เฉพาะสิ่งที่อยู่ในต้นทาง ห้ามเดาคำสั่งหรือขั้นตอน สิ่งที่ไม่ชัดให้เขียนว่ารอตรวจสอบ
 5. ตัดชื่อบุคคล อีเมล โทรศัพท์ รหัสผ่าน โทเคน และแทนเลข IP กับชื่อเครื่องด้วย <IP> <HOST> ข้ามเคสที่ยังไม่ปิด เคสทดสอบ และเคสที่ไม่มีวิธีแก้
-6. แจ้งผู้ใช้ว่าสร้างร่างใดจากแหล่งใด ข้ามรายการใดเพราะอะไร และต้องให้คนตรวจก่อนเผยแพร่"""
+6. แจ้งผู้ใช้ว่าสร้างร่างใดจากแหล่งใด ข้ามรายการใดเพราะอะไร และต้องให้คนตรวจก่อนเผยแพร่
+
+เมื่อผู้ใช้ขอฝังภาพจาก PDF ให้ใช้ km_list_pdf_images ตรวจภาพในหน้าที่ระบุ ใช้ km_add_draft_image สำหรับภาพเดียว หรือ km_add_draft_pdf_images เพื่อฝังหลายภาพจาก PDF เดียวพร้อมกัน ถ้าหน้ามีหลายภาพและระบุภาพที่ต้องการไม่ได้ ให้ขอให้ผู้ใช้เลือกก่อนฝัง"""
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
@@ -118,6 +122,35 @@ class Replaced(Draft):
     counts: list[int]
 
 
+class DraftImage(BaseModel):
+    id: int
+    alt: str
+    caption: str
+    filename: str
+
+
+class DraftWithImage(Draft):
+    image: DraftImage
+    preview_url: str
+
+
+class PdfImageSelection(BaseModel):
+    page: int = Field(ge=1, le=documents.MAX_PAGES, description="ลำดับหน้าในไฟล์ PDF เริ่มจาก 1")
+    image_index: int | None = Field(default=None, ge=1, le=pdf_images.MAX_PAGE_IMAGES, description="ลำดับจาก km_list_pdf_images ต้องระบุเมื่อหน้านั้นมีหลายภาพ")
+    alt: str = Field(min_length=1, max_length=200, description="คำอธิบายภาพสำหรับโปรแกรมอ่านหน้าจอ")
+    caption: str | None = Field(default=None, max_length=300, description="คำบรรยายหรือที่มาของภาพ")
+
+
+class EmbeddedPdfImage(DraftImage):
+    page: int
+    image_index: int
+
+
+class DraftWithPdfImages(Draft):
+    images: list[EmbeddedPdfImage]
+    preview_url: str
+
+
 class Replacement(BaseModel):
     find: Annotated[str, Field(min_length=2, max_length=1000)]
     replace: Annotated[str, Field(max_length=2000)]
@@ -140,6 +173,19 @@ class Document(BaseModel):
     part: int
     parts: int
     markdown: str
+
+
+class PdfImage(BaseModel):
+    index: int
+    name: str
+    width: int | None
+    height: int | None
+
+
+class PdfPageImages(BaseModel):
+    label: str
+    page: int
+    images: list[PdfImage]
 
 
 STATUS = {"review_due": "ถึงรอบทบทวน อาจไม่เป็นปัจจุบัน", "current": "เป็นปัจจุบัน"}
@@ -219,6 +265,22 @@ def create_server(api: KmApi | None = None) -> MCPServer:
             raise ToolError(str(e)) from None
         return _result(f"{d.label} ตอนที่ {d.part}/{d.parts}\nref={d.ref}\n\n{d.markdown}", d)
 
+    @mcp.tool(title="ดูรายการภาพฝังในหน้า PDF", annotations=READ_ONLY)
+    def km_list_pdf_images(
+        path: Annotated[str, Field(min_length=1, max_length=1000, description="พาธเต็มของไฟล์ PDF ที่ผู้ใช้ระบุ")],
+        page: Annotated[int, Field(ge=1, le=documents.MAX_PAGES, description="ลำดับหน้าในไฟล์ PDF เริ่มจาก 1")],
+    ) -> Annotated[CallToolResult, PdfPageImages]:
+        """ดูเลขลำดับ ชื่อออบเจ็กต์ และขนาดของภาพฝังในหน้าที่เลือก ก่อนใช้ image_index กับ km_add_draft_image"""
+        try:
+            result = PdfPageImages.model_validate(pdf_images.list_images(path, page))
+        except KmError as e:
+            raise ToolError(str(e)) from None
+        lines = [f"{result.label} หน้า {page} · พบ {len(result.images)} ภาพ"]
+        for image in result.images:
+            size = f" · {image.width} × {image.height} พิกเซล" if image.width is not None and image.height is not None else ""
+            lines.append(f"{image.index}. {image.name}{size}")
+        return _result("\n".join(lines), result)
+
     @mcp.tool(title="ตรวจแหล่งที่มาที่บันทึกแล้ว", annotations=READ_ONLY)
     def km_check_sources(refs: Annotated[list[Ref], Field(min_length=1, max_length=100)]) -> Annotated[CallToolResult, SourceCheck]:
         """ตรวจว่าเลขเคสหรือไฟล์ใดบันทึกใน KM แล้ว รายการที่บันทึกแล้วห้ามนำไปสร้างใหม่"""
@@ -236,7 +298,7 @@ def create_server(api: KmApi | None = None) -> MCPServer:
 
     @mcp.tool(title="อ่านฉบับล่าสุดก่อนต่อเติม", annotations=READ_ONLY)
     def km_get_draft(id: Id, cursor: Cursor = None) -> Annotated[CallToolResult, DraftText]:
-        """อ่านฉบับล่าสุด (รวมร่าง) ของเรื่องที่ผู้ใช้แก้ได้ และคืน version สำหรับ km_append_draft"""
+        """อ่านฉบับล่าสุด (รวมร่าง) ของเรื่องที่ผู้ใช้แก้ได้ และคืน version สำหรับเครื่องมือแก้ร่าง"""
         d = DraftText.model_validate(call("read_draft", id, cursor))
         more = f"\n\nยังมีต่อ cursor={d.next_cursor}" if d.next_cursor else ""
         return _result(f"{_draft(d)}\nตอนที่ {d.part}/{d.parts}\n\n{d.markdown}{more}", d)
@@ -268,6 +330,62 @@ def create_server(api: KmApi | None = None) -> MCPServer:
             body["markdown"] = markdown
         d = Draft.model_validate(call("append_draft", id, body))
         return _result(f"{'ต่อเติมแล้ว' if markdown else 'ผูกแหล่งที่มาแล้ว'}\n{_draft(d)}", d)
+
+    @mcp.tool(title="อัปโหลดและฝังภาพในร่าง KM", annotations=WRITE)
+    def km_add_draft_image(
+        id: Id,
+        version: Annotated[str, Field(min_length=1, max_length=40, description="version ล่าสุดจาก km_get_draft หรือผลการแก้ร่าง")],
+        path: Annotated[str, Field(min_length=1, max_length=1000, description="พาธเต็มของภาพ PNG, JPEG, WebP หรือ PDF ที่ผู้ใช้อนุญาต")],
+        alt: Annotated[str, Field(min_length=1, max_length=200, description="อธิบายเนื้อหาของภาพสำหรับโปรแกรมอ่านหน้าจอ")],
+        caption: Annotated[str | None, Field(max_length=300, description="คำบรรยายหรือที่มาของภาพ")] = None,
+        page: Annotated[int | None, Field(ge=1, le=documents.MAX_PAGES, description="สำหรับ PDF เท่านั้น ลำดับหน้าในไฟล์เริ่มจาก 1")] = None,
+        image_index: Annotated[int | None, Field(ge=1, le=pdf_images.MAX_PAGE_IMAGES, description="ลำดับภาพจาก km_list_pdf_images ต้องใส่เมื่อหน้า PDF มีหลายภาพ")] = None,
+    ) -> Annotated[CallToolResult, DraftWithImage]:
+        """อัปโหลดไฟล์ภาพหรือสกัดภาพฝังจากหน้า PDF แล้วฝังท้ายร่าง KM ใช้เมื่อผู้ใช้ขอ ภาพไม่เกิน 5 MiB"""
+        try:
+            if Path(path.strip().strip('"')).suffix.lower() == ".pdf":
+                if page is None:
+                    raise KmError("ระบุ page เมื่อใช้ไฟล์ PDF โดยนับจากหน้าแรกของไฟล์เป็น 1")
+                data = pdf_images.extract_image(path, page, image_index)
+            else:
+                if page is not None or image_index is not None:
+                    raise KmError("page และ image_index ใช้กับไฟล์ PDF เท่านั้น")
+                _, data = documents.read_local_file(path, (".png", ".jpg", ".jpeg", ".webp"), pdf_images.MAX_IMAGE_BYTES)
+        except KmError as e:
+            raise ToolError(str(e)) from None
+        d = DraftWithImage.model_validate(call("add_draft_image", id, {
+            "version": version, "image": b64encode(data).decode("ascii"), "alt": alt, "caption": caption,
+        }))
+        origin = f"จาก PDF หน้า {page} ภาพลำดับ {image_index or 1}" if page is not None else ""
+        return _result(f"ฝังภาพ{origin}แล้ว (ไฟล์ {d.image.id})\n{_draft(d)}\nดูตัวอย่าง {d.preview_url}", d)
+
+    @mcp.tool(title="ฝังหลายภาพจาก PDF ในร่างเดียว", annotations=WRITE)
+    def km_add_draft_pdf_images(
+        id: Id,
+        version: Annotated[str, Field(min_length=1, max_length=40, description="version ล่าสุดของร่าง")],
+        path: Annotated[str, Field(min_length=1, max_length=1000, description="พาธเต็มของไฟล์ PDF ที่ผู้ใช้อนุญาต")],
+        selections: Annotated[list[PdfImageSelection], Field(min_length=1, max_length=pdf_images.MAX_BATCH_IMAGES, description="รายการภาพตามลำดับที่ต้องการให้แสดงท้ายร่าง")],
+    ) -> Annotated[CallToolResult, DraftWithPdfImages]:
+        """สกัดหลายภาพจาก PDF เดียวและฝังลงในร่างด้วยคำขอเดียว หากภาพใดมีปัญหาจะไม่บันทึกทั้งชุด"""
+        positions = [(s.page, s.image_index or 1) for s in selections]
+        if len(set(positions)) != len(positions):
+            raise ToolError("เลือกภาพเดิมซ้ำในคำขอเดียวกัน")
+        try:
+            extracted = pdf_images.extract_images(path, [(s.page, s.image_index) for s in selections])
+            images = [
+                {"image": b64encode(data).decode("ascii"), "alt": s.alt, "caption": s.caption}
+                for s, data in zip(selections, extracted, strict=True)
+            ]
+        except KmError as e:
+            raise ToolError(str(e)) from None
+        result = call("add_draft_image", id, {"version": version, "images": images})
+        result["images"] = [
+            {**image, "page": page, "image_index": index}
+            for image, (page, index) in zip(result["images"], positions, strict=True)
+        ]
+        d = DraftWithPdfImages.model_validate(result)
+        pages = ", ".join(str(page) for page in dict.fromkeys(i.page for i in d.images))
+        return _result(f"ฝัง {len(d.images)} ภาพจาก PDF หน้า {pages} แล้ว\n{_draft(d)}\nดูตัวอย่าง {d.preview_url}", d)
 
     @mcp.tool(title="แทนคำในเรื่องเดิม", annotations=WRITE)
     def km_replace_text(
